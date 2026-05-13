@@ -158,6 +158,14 @@ class GRPOConfig(_BaseConfig):
         sglang_server_timeout (`float`, *optional*, defaults to `240.0`):
             Total timeout duration in seconds to wait for the SGLang server to be up. If the server is not up after the
             timeout, a `ConnectionError` is raised.
+        sglang_sync_mode (`str`, *optional*, defaults to `"none"`):
+            How to synchronize trainer weights to the external SGLang server. `"none"` keeps the server weights static.
+            `"distributed"` will use SGLang's distributed weight update group once sync is enabled. `"disk"` is reserved
+            for future checkpoint reload support through SGLang's `update_weights_from_disk` endpoint.
+        sglang_weight_update_group_name (`str`, *optional*, defaults to `"trl"`):
+            Name of the SGLang distributed weight update group. Only used when `sglang_sync_mode="distributed"`.
+        sglang_weight_update_group_backend (`str`, *optional*, defaults to `"nccl"`):
+            Backend for SGLang's distributed weight update group. Only `"nccl"` is supported initially.
 
         > Parameters that control colocated vLLM execution (only used when `vllm_mode` is `"colocate"`)
 
@@ -610,6 +618,27 @@ class GRPOConfig(_BaseConfig):
             "after the timeout, a `ConnectionError` is raised."
         },
     )
+    sglang_sync_mode: str = field(
+        default="none",
+        metadata={
+            "help": "How to synchronize trainer weights to the external SGLang server. `none` keeps the server weights "
+            "static. `distributed` will use SGLang's distributed weight update group once sync is enabled. `disk` is "
+            "reserved for future checkpoint reload support through SGLang's `update_weights_from_disk` endpoint."
+        },
+    )
+    sglang_weight_update_group_name: str = field(
+        default="trl",
+        metadata={
+            "help": "Name of the SGLang distributed weight update group. Only used when "
+            "`sglang_sync_mode='distributed'`."
+        },
+    )
+    sglang_weight_update_group_backend: str = field(
+        default="nccl",
+        metadata={
+            "help": "Backend for SGLang's distributed weight update group. Only `nccl` is supported initially."
+        },
+    )
 
     # Parameters that control colocated vLLM execution (only used when `vllm_mode` is `"colocate"`)
     vllm_gpu_memory_utilization: float = field(
@@ -931,6 +960,17 @@ class GRPOConfig(_BaseConfig):
 
         if self.use_vllm and self.use_sglang:
             raise ValueError("`use_vllm` and `use_sglang` are mutually exclusive. Please enable only one backend.")
+
+        if self.sglang_sync_mode not in ["none", "distributed", "disk"]:
+            raise ValueError(
+                f"Invalid `sglang_sync_mode`: {self.sglang_sync_mode}. Possible values are 'none', 'distributed', "
+                "and 'disk'."
+            )
+        if self.sglang_weight_update_group_backend != "nccl":
+            raise ValueError(
+                f"Invalid `sglang_weight_update_group_backend`: {self.sglang_weight_update_group_backend}. "
+                "Only 'nccl' is supported initially."
+            )
 
         if self.use_transformers_paged:
             warnings.warn(

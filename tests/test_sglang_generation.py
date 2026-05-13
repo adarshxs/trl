@@ -254,3 +254,21 @@ class TestSGLangGeneration:
 def test_grpo_config_rejects_vllm_and_sglang(tmp_path):
     with pytest.raises(ValueError, match="mutually exclusive"):
         GRPOConfig(output_dir=tmp_path, use_vllm=True, use_sglang=True)
+
+
+def test_grpo_config_sglang_sync_defaults(tmp_path):
+    config = GRPOConfig(output_dir=tmp_path)
+
+    assert config.sglang_sync_mode == "none"
+    assert config.sglang_weight_update_group_name == "trl"
+    assert config.sglang_weight_update_group_backend == "nccl"
+
+
+def test_grpo_config_rejects_invalid_sglang_sync_mode(tmp_path):
+    with pytest.raises(ValueError, match="sglang_sync_mode"):
+        GRPOConfig(output_dir=tmp_path, sglang_sync_mode="tensor")
+
+
+def test_grpo_config_rejects_invalid_sglang_weight_update_backend(tmp_path):
+    with pytest.raises(ValueError, match="sglang_weight_update_group_backend"):
+        GRPOConfig(output_dir=tmp_path, sglang_weight_update_group_backend="gloo")
