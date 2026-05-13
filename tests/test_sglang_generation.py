@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from trl import GRPOConfig
 from trl.generation.sglang_client import SGLangClient
@@ -182,6 +183,15 @@ class TestSGLangClient:
 
 
 class TestSGLangGeneration:
+    def _make_accelerator(self):
+        return SimpleNamespace(
+            is_main_process=True,
+            process_index=0,
+            device=torch.device("cpu"),
+            state=SimpleNamespace(deepspeed_plugin=None),
+            wait_for_everyone=MagicMock(),
+        )
+
     def test_generate_matches_vllm_style_contract(self):
         accelerator = SimpleNamespace(
             is_main_process=True,
@@ -319,6 +329,76 @@ class TestSGLangGeneration:
 
         client.init_weights_update_group.assert_not_called()
         client.destroy_weights_update_group.assert_not_called()
+
+    def test_sync_weights_updates_plain_parameters_from_distributed(self):
+        accelerator = self._make_accelerator()
+        client = MagicMock()
+        model = torch.nn.Linear(2, 1, bias=False)
+
+        with (
+            patch("trl.generation.sglang_generation.SGLangClient", return_value=client),
+            patch("trl.generation.sglang_generation.dist.broadcast") as broadcast,
+        ):
+            generation = SGLangGeneration(
+                model=model,
+                accelerator=accelerator,
+                is_fsdp_enabled=False,
+                processing_class=object(),
+                sync_mode="distributed",
+                weight_update_group_name="trl",
+            )
+            generation._weight_update_group = "group"
+            generation.init_weights_update_group = MagicMock()
+
+            generation.sync_weights()
+
+        generation.init_weights_update_group.assert_called_once()
+        client.pause_generation.assert_called_once_with(mode="retract")
+        client.update_weights_from_distributed.assert_called_once()
+        kwargs = client.update_weights_from_distributed.call_args.kwargs
+        assert kwargs["names"] == ["weight"]
+        assert kwargs["dtypes"] == [model.weight.dtype]
+        assert kwargs["shapes"] == [tuple(model.weight.shape)]
+        assert kwargs["group_name"] == "trl"
+        assert kwargs["flush_cache"] is True
+        assert kwargs["weight_version"] == "1"
+        broadcast.assert_called_once()
+        assert broadcast.call_args.args[0].data_ptr() == model.weight.data.data_ptr()
+        assert broadcast.call_args.args[1] == 0
+        assert broadcast.call_args.kwargs["group"] == "group"
+        client.continue_generation.assert_called_once()
+
+    def test_sync_weights_returns_when_sync_disabled(self):
+        accelerator = self._make_accelerator()
+        client = MagicMock()
+
+        with patch("trl.generation.sglang_generation.SGLangClient", return_value=client):
+            generation = SGLangGeneration(
+                model=torch.nn.Linear(1, 1),
+                accelerator=accelerator,
+                is_fsdp_enabled=False,
+                processing_class=object(),
+                sync_mode="none",
+            )
+            generation.sync_weights()
+
+        client.pause_generation.assert_not_called()
+        client.update_weights_from_distributed.assert_not_called()
+
+    def test_sync_weights_rejects_fsdp_for_now(self):
+        accelerator = self._make_accelerator()
+
+        with patch("trl.generation.sglang_generation.SGLangClient"):
+            generation = SGLangGeneration(
+                model=torch.nn.Linear(1, 1),
+                accelerator=accelerator,
+                is_fsdp_enabled=True,
+                processing_class=object(),
+                sync_mode="distributed",
+            )
+
+        with pytest.raises(NotImplementedError, match="FSDP"):
+            generation.sync_weights()
 
 
 def test_grpo_config_rejects_vllm_and_sglang(tmp_path):

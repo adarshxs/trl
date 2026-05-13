@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
-from accelerate.utils import broadcast_object_list, gather_object
+from accelerate.utils import broadcast_object_list, gather_object, is_peft_model
 from packaging.version import Version
 from torch.distributed.distributed_c10d import (
     Backend,
@@ -218,11 +218,98 @@ class SGLangGeneration:
                 self._weight_update_group = None
         accelerator.wait_for_everyone()
 
+    def _fix_param_name_to_sglang(self, name: str, extra_prefixes: list[str] | None = None) -> str:
+        extra_prefixes = extra_prefixes or []
+        prefixes = ["_checkpoint_wrapped_module."] + extra_prefixes
+        for prefix in prefixes:
+            name = name.replace(prefix, "")
+        return name
+
+    def _update_named_param_from_distributed(
+        self,
+        name: str,
+        param: torch.Tensor,
+        *,
+        flush_cache: bool = False,
+        weight_version: str | None = None,
+    ):
+        if self._weight_update_group is None:
+            raise RuntimeError("SGLang weight update group is not initialized.")
+
+        accelerator = self.accelerator
+        if not accelerator.is_main_process:
+            return
+
+        if param.is_cpu and self.weight_update_group_backend == "nccl":
+            param = param.to(accelerator.device)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            update_future = executor.submit(
+                self.sglang_client.update_weights_from_distributed,
+                names=[name],
+                dtypes=[param.dtype],
+                shapes=[tuple(param.shape)],
+                group_name=self.weight_update_group_name,
+                flush_cache=flush_cache,
+                weight_version=weight_version,
+            )
+            dist.broadcast(param.data, 0, group=self._weight_update_group)
+            return update_future.result()
+
     def sync_weights(self):
-        raise NotImplementedError(
-            "SGLangGeneration does not support online weight synchronization yet. Launch the external SGLang server "
-            "with the weights you want to use for generation."
-        )
+        """
+        Synchronize plain model parameters to SGLang through its distributed weight update group.
+        """
+        if self.sync_mode == "none":
+            return
+        if self.sync_mode == "disk":
+            raise NotImplementedError("SGLang disk-based weight sync is not implemented in GRPOTrainer yet.")
+        if self.sync_mode != "distributed":
+            raise ValueError(f"Unknown SGLang sync mode: {self.sync_mode}.")
+        if self.is_fsdp_enabled:
+            raise NotImplementedError("SGLang distributed weight sync for FSDP is not implemented yet.")
+
+        model = self.model
+        accelerator = self.accelerator
+        if is_peft_model(model):
+            raise NotImplementedError("SGLang distributed weight sync for PEFT models is not implemented yet.")
+
+        self.init_weights_update_group()
+
+        deepspeed_plugin = accelerator.state.deepspeed_plugin
+        zero_stage_3 = deepspeed_plugin is not None and deepspeed_plugin.zero_stage == 3
+        if zero_stage_3:
+            import deepspeed
+
+            gather_if_zero3 = deepspeed.zero.GatheredParameters
+        else:
+            gather_if_zero3 = nullcontext
+
+        paused = False
+        try:
+            if accelerator.is_main_process:
+                self.sglang_client.pause_generation(mode="retract")
+                paused = True
+
+            params = list(model.named_parameters())
+            for idx, (name, param) in enumerate(params):
+                name = self._fix_param_name_to_sglang(name)
+                with gather_if_zero3([param]):
+                    if accelerator.is_main_process:
+                        self._update_named_param_from_distributed(
+                            name,
+                            param.data,
+                            flush_cache=idx == len(params) - 1,
+                            weight_version=str(getattr(self, "_weight_version", 0) + 1),
+                        )
+
+            if accelerator.is_main_process:
+                self._weight_version = getattr(self, "_weight_version", 0) + 1
+        finally:
+            if accelerator.is_main_process and paused:
+                self.sglang_client.continue_generation()
+
+        accelerator.wait_for_everyone()
 
     def generate(
         self,
