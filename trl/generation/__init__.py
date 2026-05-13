@@ -14,10 +14,15 @@
 
 """Generation backends for TRL trainers."""
 
-from ..import_utils import is_vllm_available
-
+from ..import_utils import is_requests_available, is_vllm_available
+# TODO(adarshxs): enum all generation backends
 
 __all__ = []
+
+if is_requests_available():
+    from .sglang_generation import SGLangGeneration
+
+    __all__.append("SGLangGeneration")
 
 if is_vllm_available():
     from .vllm_generation import VLLMGeneration

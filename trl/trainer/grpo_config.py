@@ -141,6 +141,24 @@ class GRPOConfig(_BaseConfig):
             Port number for the weight update group. This is used to communicate with the vLLM server. Unless the port
             is occupied, there is no need to change it.
 
+        > Parameters that control generation acceleration powered by SGLang
+
+        use_sglang (`bool`, *optional*, defaults to `False`):
+            Whether to use an externally launched SGLang server for generating completions. This first integration is
+            server-only, text-only, uses SGLang's `/generate` endpoint, and does not synchronize weights from TRL. Start
+            SGLang separately, for example with
+            `python -m sglang.launch_server --model-path ... --port 30000`.
+        sglang_server_base_url (`str`, *optional*):
+            Base URL for the SGLang server (e.g., `"http://localhost:30000"`). If provided, `sglang_server_host` and
+            `sglang_server_port` are ignored.
+        sglang_server_host (`str`, *optional*, defaults to `"0.0.0.0"`):
+            Host of the SGLang server to connect to. Ignored if `sglang_server_base_url` is provided.
+        sglang_server_port (`int`, *optional*, defaults to `30000`):
+            Port of the SGLang server to connect to. Ignored if `sglang_server_base_url` is provided.
+        sglang_server_timeout (`float`, *optional*, defaults to `240.0`):
+            Total timeout duration in seconds to wait for the SGLang server to be up. If the server is not up after the
+            timeout, a `ConnectionError` is raised.
+
         > Parameters that control colocated vLLM execution (only used when `vllm_mode` is `"colocate"`)
 
         vllm_gpu_memory_utilization (`float`, *optional*, defaults to `0.3`):
@@ -560,6 +578,39 @@ class GRPOConfig(_BaseConfig):
         },
     )
 
+    # Parameters that control generation acceleration powered by SGLang
+    use_sglang: bool = field(
+        default=False,
+        metadata={
+            "help": "Whether to use an externally launched SGLang server for generating completions. This first "
+            "integration is server-only, text-only, uses SGLang's `/generate` endpoint, and does not synchronize "
+            "weights from TRL. Launch SGLang separately, for example with "
+            "`python -m sglang.launch_server --model-path ... --port 30000`."
+        },
+    )
+    sglang_server_base_url: str | None = field(
+        default=None,
+        metadata={
+            "help": "Base URL for the SGLang server (e.g., 'http://localhost:30000'). If provided, "
+            "`sglang_server_host` and `sglang_server_port` are ignored."
+        },
+    )
+    sglang_server_host: str = field(
+        default="0.0.0.0",
+        metadata={"help": "Host of the SGLang server to connect to. Ignored if sglang_server_base_url is provided."},
+    )
+    sglang_server_port: int = field(
+        default=30000,
+        metadata={"help": "Port of the SGLang server to connect to. Ignored if sglang_server_base_url is provided."},
+    )
+    sglang_server_timeout: float = field(
+        default=240.0,
+        metadata={
+            "help": "Total timeout duration in seconds to wait for the SGLang server to be up. If the server is not up "
+            "after the timeout, a `ConnectionError` is raised."
+        },
+    )
+
     # Parameters that control colocated vLLM execution (only used when `vllm_mode` is `"colocate"`)
     vllm_gpu_memory_utilization: float = field(
         default=0.3,
@@ -877,6 +928,9 @@ class GRPOConfig(_BaseConfig):
 
     def __post_init__(self):
         super().__post_init__()
+
+        if self.use_vllm and self.use_sglang:
+            raise ValueError("`use_vllm` and `use_sglang` are mutually exclusive. Please enable only one backend.")
 
         if self.use_transformers_paged:
             warnings.warn(

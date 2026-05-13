@@ -65,6 +65,7 @@ from ..chat_template_utils import (
 )
 from ..data_utils import apply_chat_template, is_conversational, prepare_multimodal_messages
 from ..extras.profiling import profiling_context, profiling_decorator
+from ..generation.sglang_generation import SGLangGeneration
 from ..generation.vllm_generation import VLLMGeneration
 from ..import_utils import is_jmespath_available, is_liger_kernel_available
 from ..models import prepare_deepspeed, prepare_fsdp, unwrap_model_for_generation
@@ -330,6 +331,13 @@ class GRPOTrainer(_BaseTrainer):
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
 
+        if args.use_vllm and args.use_sglang:
+            raise ValueError("`use_vllm` and `use_sglang` are mutually exclusive. Please enable only one backend.")
+        if args.use_sglang and self._is_vlm:
+            raise NotImplementedError("SGLang generation currently supports text-only GRPO training.")
+        if args.use_sglang and (tools or environment_factory):
+            raise NotImplementedError("SGLang generation currently does not support tools or environment rollouts.")
+
         # Resolve vision placeholder token IDs once. Used by the forward pass to rebuild mm_token_type_ids
         # when tool responses inject images into the completion (see _generate forward_kwargs block).
         self._image_pad_token_id = None
@@ -560,6 +568,7 @@ class GRPOTrainer(_BaseTrainer):
         self.use_transformers_paged = args.use_transformers_paged
         self.pad_to_multiple_of = args.pad_to_multiple_of
         self.use_vllm = args.use_vllm
+        self.use_sglang = args.use_sglang
         self.vllm_mode = args.vllm_mode
         self.vllm_gpu_memory_utilization = args.vllm_gpu_memory_utilization  # only applies to colocation mode
         self.vllm_tensor_parallel_size = args.vllm_tensor_parallel_size  # only applies to colocation mode
@@ -615,7 +624,11 @@ class GRPOTrainer(_BaseTrainer):
                 "set to `'token'` (the default)."
             )
 
-        if self.loss_type == "vespo" and self.use_vllm and self.vllm_importance_sampling_correction:
+        if (
+            self.loss_type == "vespo"
+            and (self.use_vllm or self.use_sglang)
+            and self.vllm_importance_sampling_correction
+        ):
             if self.vllm_importance_sampling_mode not in ["token_truncate", "token_mask"]:
                 raise ValueError(
                     f"VESPO loss requires `vllm_importance_sampling_mode` to be either 'token_truncate' or "
@@ -797,6 +810,30 @@ class GRPOTrainer(_BaseTrainer):
                 generation_kwargs=args.generation_kwargs,
             )
             self._last_loaded_step = -1  # tag to avoid useless loading during grad accumulation
+        elif self.use_sglang:
+            if self.accelerator.is_main_process:
+                logger.warning(
+                    "SGLang generation is server-only and does not synchronize weights from TRL yet. The external "
+                    "SGLang server must already be running with the weights you want to use."
+                )
+            self.sglang_generation = SGLangGeneration(
+                model=self.model,
+                accelerator=self.accelerator,
+                is_fsdp_enabled=self.is_fsdp_enabled,
+                processing_class=self.processing_class,
+                server_base_url=args.sglang_server_base_url,
+                server_host=args.sglang_server_host,
+                server_port=args.sglang_server_port,
+                server_timeout=args.sglang_server_timeout,
+                repetition_penalty=self.repetition_penalty,
+                temperature=self.temperature,
+                top_p=self.top_p,
+                top_k=self.top_k,
+                min_p=self.min_p,
+                max_completion_length=self.max_completion_length,
+                logprobs=0,  # we only need the generated token logprobs for the importance sampling correction
+                generation_kwargs=args.generation_kwargs,
+            )
         else:
             generation_kwargs = {
                 "max_new_tokens": self.max_completion_length,
@@ -1356,6 +1393,16 @@ class GRPOTrainer(_BaseTrainer):
                 profiler=profiling_context(self, "vLLM.generate"),
             )
             # vLLM returns per-token top-k logprobs; keep only the top-1 (sampled token) logprob
+            logprobs = [[lp[0] for lp in seq] for seq in logprobs]
+
+        elif self.use_sglang:
+            num_generations = self.num_generations if mode == "train" else self.num_generations_eval
+            _, completion_ids, logprobs, _ = self.sglang_generation.generate(
+                prompts=prompt_ids,
+                images=images,
+                num_generations=num_generations,
+                profiler=profiling_context(self, "SGLang.generate"),
+            )
             logprobs = [[lp[0] for lp in seq] for seq in logprobs]
 
         elif self.use_transformers_paged:
@@ -2042,11 +2089,11 @@ class GRPOTrainer(_BaseTrainer):
             # samples may come from an earlier version of the model. In that case, we need to track old_per_token_logps
             # for importance sampling. If the steps are aligned, importance sampling isn't necessary and we set
             # old_per_token_logps to None.
-            # When using vLLM, we always compute old_per_token_logps for importance sampling, it was shown that the
-            # distribution mismatch between vLLM and the training model can be large and harm the training.
+            # When using an external sampler, we always compute old_per_token_logps for importance sampling. The
+            # distribution mismatch between rollout and training backends can be large and harm training.
             generate_every = self.args.steps_per_generation * self.num_iterations  # generation frequency
             if self.args.gradient_accumulation_steps % generate_every != 0 or (
-                self.use_vllm and self.vllm_importance_sampling_correction
+                (self.use_vllm or self.use_sglang) and self.vllm_importance_sampling_correction
             ):
                 old_per_token_logps, _ = self._get_per_token_logps_and_entropies(
                     self.model,
@@ -2060,8 +2107,9 @@ class GRPOTrainer(_BaseTrainer):
             else:
                 old_per_token_logps = None
 
-            # Compute the importance sampling ratio when using vLLM, to correct for potential distribution mismatch
-            if self.use_vllm and self.vllm_importance_sampling_correction:
+            # Compute the importance sampling ratio when using an external sampler, to correct for potential
+            # distribution mismatch.
+            if (self.use_vllm or self.use_sglang) and self.vllm_importance_sampling_correction:
                 mask = completion_mask if tool_mask is None else completion_mask * tool_mask
                 per_token_logps_diff = (old_per_token_logps - sampling_per_token_logps) * mask
 
@@ -2231,7 +2279,7 @@ class GRPOTrainer(_BaseTrainer):
         if images is not None:
             self._logs["images"].extend(gather_object(images))
 
-        if self.use_vllm and self.vllm_importance_sampling_correction:
+        if (self.use_vllm or self.use_sglang) and self.vllm_importance_sampling_correction:
             delta = torch.abs(old_per_token_logps - sampling_per_token_logps)
             mask = completion_mask.bool() if tool_mask is None else (completion_mask * tool_mask).bool()
             delta = delta[mask]
@@ -2277,7 +2325,7 @@ class GRPOTrainer(_BaseTrainer):
         }
         if old_per_token_logps is not None:
             output["old_per_token_logps"] = old_per_token_logps
-        if self.use_vllm and self.vllm_importance_sampling_correction:
+        if (self.use_vllm or self.use_sglang) and self.vllm_importance_sampling_correction:
             output["importance_sampling_ratio"] = vllm_importance_sampling_ratio
         if sampling_per_token_logps is not None:
             output["sampling_per_token_logps"] = sampling_per_token_logps
@@ -2557,7 +2605,11 @@ class GRPOTrainer(_BaseTrainer):
         if entropy_mask is not None:
             per_token_loss = per_token_loss * entropy_mask
 
-        if self.use_vllm and self.vllm_importance_sampling_correction and self.loss_type != "vespo":
+        if (
+            (self.use_vllm or self.use_sglang)
+            and self.vllm_importance_sampling_correction
+            and self.loss_type != "vespo"
+        ):
             per_token_loss = per_token_loss * inputs["importance_sampling_ratio"]
 
         if self.beta != 0.0:
