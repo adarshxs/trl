@@ -175,6 +175,7 @@ class TestGRPORolloutDispatch:
         trainer.use_sglang = False
         trainer.use_transformers_paged = False
         trainer.vllm_generation = SimpleNamespace(sync_weights=MagicMock())
+        trainer.sglang_generation = SimpleNamespace(sync_weights=MagicMock())
         trainer.processing_class = SimpleNamespace(
             batch_decode=MagicMock(return_value=["decoded"]),
         )
@@ -229,6 +230,36 @@ class TestGRPORolloutDispatch:
         trainer.vllm_generation.sync_weights.assert_called_once()
         assert trainer._last_loaded_step == trainer.state.global_step
         trainer.rollout_func.assert_called_once_with(["prompt"], trainer)
+
+    def test_generate_rollout_func_syncs_sglang_weights_when_needed(self):
+        trainer = self._make_trainer()
+        trainer.use_sglang = True
+        trainer.rollout_func = MagicMock(
+            return_value={"prompt_ids": [[1]], "completion_ids": [[2]], "logprobs": [[0.0]]}
+        )
+
+        trainer._generate(["prompt"])
+
+        trainer.sglang_generation.sync_weights.assert_called_once()
+        assert trainer._last_loaded_step == trainer.state.global_step
+        trainer.rollout_func.assert_called_once_with(["prompt"], trainer)
+
+    def test_generate_single_turn_syncs_sglang_weights_when_needed(self):
+        trainer = self._make_trainer()
+        trainer.use_sglang = True
+        trainer.num_generations = 1
+        trainer.num_generations_eval = 1
+        trainer.sglang_generation = SimpleNamespace(
+            sync_weights=MagicMock(),
+            generate=MagicMock(return_value=([[1]], [[2]], [[[-0.1]]], [[[2]]])),
+        )
+
+        completion_ids, logprobs = trainer._generate_single_turn([[1]], images=None, multimodal_fields={})
+
+        trainer.sglang_generation.sync_weights.assert_called_once()
+        assert trainer._last_loaded_step == trainer.state.global_step
+        assert completion_ids == [[2]]
+        assert logprobs == [[-0.1]]
 
     def test_generate_rollout_func_raises_when_required_keys_are_missing(self):
         trainer = self._make_trainer()

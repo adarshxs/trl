@@ -812,10 +812,16 @@ class GRPOTrainer(_BaseTrainer):
             self._last_loaded_step = -1  # tag to avoid useless loading during grad accumulation
         elif self.use_sglang:
             if self.accelerator.is_main_process:
-                logger.warning(
-                    "SGLang generation is server-only and does not synchronize weights from TRL yet. The external "
-                    "SGLang server must already be running with the weights you want to use."
-                )
+                if args.sglang_sync_mode == "none":
+                    logger.warning(
+                        "SGLang generation is configured with `sglang_sync_mode='none'`, so the external SGLang "
+                        "server weights will stay static during training."
+                    )
+                else:
+                    logger.warning(
+                        "SGLang generation is server-only. The external SGLang server must already be running and "
+                        "configured for TRL weight updates."
+                    )
             self.sglang_generation = SGLangGeneration(
                 model=self.model,
                 accelerator=self.accelerator,
@@ -838,6 +844,7 @@ class GRPOTrainer(_BaseTrainer):
                 logprobs=0,  # we only need the generated token logprobs for the importance sampling correction
                 generation_kwargs=args.generation_kwargs,
             )
+            self._last_loaded_step = -1  # tag to avoid useless loading during grad accumulation
         else:
             generation_kwargs = {
                 "max_new_tokens": self.max_completion_length,
@@ -1400,6 +1407,12 @@ class GRPOTrainer(_BaseTrainer):
             logprobs = [[lp[0] for lp in seq] for seq in logprobs]
 
         elif self.use_sglang:
+            # Sync weights if training step changed
+            if self.state.global_step != self._last_loaded_step:
+                with profiling_context(self, "sync_weights"):
+                    self.sglang_generation.sync_weights()
+                self._last_loaded_step = self.state.global_step
+
             num_generations = self.num_generations if mode == "train" else self.num_generations_eval
             _, completion_ids, logprobs, _ = self.sglang_generation.generate(
                 prompts=prompt_ids,
@@ -1749,10 +1762,14 @@ class GRPOTrainer(_BaseTrainer):
         prompts = copy.deepcopy(prompts)
 
         if self.rollout_func is not None:
-            # Keep vLLM weights in sync for custom rollouts that rely on vLLM utilities.
+            # Keep external rollout backend weights in sync for custom rollouts that rely on backend utilities.
             if self.use_vllm and self.state.global_step != self._last_loaded_step:
                 with profiling_context(self, "sync_weights"):
                     self.vllm_generation.sync_weights()
+                self._last_loaded_step = self.state.global_step
+            if self.use_sglang and self.state.global_step != self._last_loaded_step:
+                with profiling_context(self, "sync_weights"):
+                    self.sglang_generation.sync_weights()
                 self._last_loaded_step = self.state.global_step
 
             # Pass prompts to rollout_func preserving structured messages.
