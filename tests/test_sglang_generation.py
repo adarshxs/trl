@@ -32,6 +32,8 @@ class MockResponse:
         self.text = text
 
     def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
         return self._payload
 
 
@@ -94,6 +96,89 @@ class TestSGLangClient:
 
         with pytest.raises(ValueError, match="output_token_logprobs"):
             client.generate([[1, 2]])
+
+    def test_control_endpoints_post_expected_payloads(self):
+        with patch.object(SGLangClient, "check_server"):
+            client = SGLangClient(base_url="http://localhost:30000")
+        client.session.post = MagicMock(return_value=MockResponse({"success": True}))
+
+        assert client.pause_generation(mode="retract") == {"success": True}
+        assert client.continue_generation() == {"success": True}
+        assert client.update_weights_from_disk(
+            model_path="/tmp/checkpoint",
+            load_format="safetensors",
+            flush_cache=True,
+            weight_version="7",
+        ) == {"success": True}
+        assert client.destroy_weights_update_group(group_name="trl") == {"success": True}
+
+        assert [call.args[0] for call in client.session.post.call_args_list] == [
+            "http://localhost:30000/pause_generation",
+            "http://localhost:30000/continue_generation",
+            "http://localhost:30000/update_weights_from_disk",
+            "http://localhost:30000/destroy_weights_update_group",
+        ]
+        assert client.session.post.call_args_list[0].kwargs["json"] == {"mode": "retract"}
+        assert client.session.post.call_args_list[1].kwargs["json"] == {}
+        assert client.session.post.call_args_list[2].kwargs["json"] == {
+            "model_path": "/tmp/checkpoint",
+            "flush_cache": True,
+            "load_format": "safetensors",
+            "weight_version": "7",
+        }
+        assert client.session.post.call_args_list[3].kwargs["json"] == {"group_name": "trl"}
+
+    def test_flush_cache_posts_timeout_param(self):
+        with patch.object(SGLangClient, "check_server"):
+            client = SGLangClient(base_url="http://localhost:30000")
+        client.session.post = MagicMock(return_value=MockResponse({"success": True}))
+
+        assert client.flush_cache(timeout=30) == {"success": True}
+
+        client.session.post.assert_called_once_with("http://localhost:30000/flush_cache", params={"timeout": 30})
+
+    def test_distributed_weight_update_endpoints_post_expected_payloads(self):
+        with patch.object(SGLangClient, "check_server"):
+            client = SGLangClient(base_url="http://localhost:30000")
+        client.session.post = MagicMock(return_value=MockResponse({"success": True}))
+
+        assert client.init_weights_update_group(
+            master_address="127.0.0.1",
+            master_port=1234,
+            rank_offset=1,
+            world_size=2,
+            group_name="trl",
+            backend="nccl",
+        ) == {"success": True}
+        assert client.update_weights_from_distributed(
+            names=["model.embed_tokens.weight"],
+            dtypes=["torch.bfloat16"],
+            shapes=[(10, 4)],
+            group_name="trl",
+            flush_cache=True,
+            weight_version="8",
+            load_format="flattened_bucket",
+        ) == {"success": True}
+
+        assert client.session.post.call_args_list[0].args[0] == "http://localhost:30000/init_weights_update_group"
+        assert client.session.post.call_args_list[0].kwargs["json"] == {
+            "master_address": "127.0.0.1",
+            "master_port": 1234,
+            "rank_offset": 1,
+            "world_size": 2,
+            "group_name": "trl",
+            "backend": "nccl",
+        }
+        assert client.session.post.call_args_list[1].args[0] == "http://localhost:30000/update_weights_from_distributed"
+        assert client.session.post.call_args_list[1].kwargs["json"] == {
+            "names": ["model.embed_tokens.weight"],
+            "dtypes": ["bfloat16"],
+            "shapes": [[10, 4]],
+            "group_name": "trl",
+            "flush_cache": True,
+            "weight_version": "8",
+            "load_format": "flattened_bucket",
+        }
 
 
 class TestSGLangGeneration:

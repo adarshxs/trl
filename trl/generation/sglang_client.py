@@ -180,3 +180,110 @@ class SGLangClient:
             "logprobs": all_logprobs if logprobs is not None else None,
             "logprob_token_ids": all_logprob_token_ids if logprobs is not None else None,
         }
+
+    def _post(self, endpoint: str, payload: dict | None = None):
+        response = self.session.post(f"{self.base_url}/{endpoint.lstrip('/')}", json=payload or {})
+        if response.status_code != 200:
+            raise Exception(f"Request failed: {response.status_code}, {response.text}")
+        return response.json()
+
+    def flush_cache(self, timeout: float | None = None):
+        """
+        Flush the SGLang radix/KV cache.
+        """
+        params = {"timeout": timeout} if timeout is not None else None
+        response = self.session.post(f"{self.base_url}/flush_cache", params=params)
+        if response.status_code != 200:
+            raise Exception(f"Request failed: {response.status_code}, {response.text}")
+        try:
+            return response.json()
+        except requests.exceptions.JSONDecodeError:
+            return response.text
+
+    def pause_generation(self, mode: str = "retract"):
+        """
+        Pause SGLang generation before a weight update.
+        """
+        return self._post("pause_generation", {"mode": mode})
+
+    def continue_generation(self):
+        """
+        Resume SGLang generation after a weight update.
+        """
+        return self._post("continue_generation")
+
+    def update_weights_from_disk(
+        self,
+        model_path: str,
+        load_format: str | None = None,
+        flush_cache: bool = True,
+        weight_version: str | None = None,
+    ):
+        """
+        Ask SGLang to reload compatible weights from disk.
+        """
+        payload = {
+            "model_path": model_path,
+            "flush_cache": flush_cache,
+        }
+        if load_format is not None:
+            payload["load_format"] = load_format
+        if weight_version is not None:
+            payload["weight_version"] = weight_version
+        return self._post("update_weights_from_disk", payload)
+
+    def init_weights_update_group(
+        self,
+        master_address: str,
+        master_port: int,
+        rank_offset: int,
+        world_size: int,
+        group_name: str = "weight_update_group",
+        backend: str = "nccl",
+    ):
+        """
+        Initialize SGLang's distributed weight update group.
+        """
+        return self._post(
+            "init_weights_update_group",
+            {
+                "master_address": master_address,
+                "master_port": master_port,
+                "rank_offset": rank_offset,
+                "world_size": world_size,
+                "group_name": group_name,
+                "backend": backend,
+            },
+        )
+
+    def update_weights_from_distributed(
+        self,
+        names: list[str],
+        dtypes: list,
+        shapes: list,
+        group_name: str = "weight_update_group",
+        flush_cache: bool = True,
+        weight_version: str | None = None,
+        load_format: str | None = None,
+    ):
+        """
+        Ask SGLang to receive weights from an initialized distributed group.
+        """
+        payload = {
+            "names": names,
+            "dtypes": [str(dtype).replace("torch.", "") for dtype in dtypes],
+            "shapes": [list(shape) for shape in shapes],
+            "group_name": group_name,
+            "flush_cache": flush_cache,
+        }
+        if weight_version is not None:
+            payload["weight_version"] = weight_version
+        if load_format is not None:
+            payload["load_format"] = load_format
+        return self._post("update_weights_from_distributed", payload)
+
+    def destroy_weights_update_group(self, group_name: str = "weight_update_group"):
+        """
+        Destroy SGLang's distributed weight update group.
+        """
+        return self._post("destroy_weights_update_group", {"group_name": group_name})
