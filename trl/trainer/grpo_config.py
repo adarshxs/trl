@@ -166,6 +166,9 @@ class GRPOConfig(_BaseConfig):
             Name of the SGLang distributed weight update group. Only used when `sglang_sync_mode="distributed"`.
         sglang_weight_update_group_backend (`str`, *optional*, defaults to `"nccl"`):
             Backend for SGLang's distributed weight update group. Only `"nccl"` is supported initially.
+        sglang_weight_update_server_world_size (`int`, *optional*, defaults to `1`):
+            Number of SGLang server ranks that will join the distributed weight update group. This should match the
+            number of SGLang ranks in the external server.
 
         > Parameters that control colocated vLLM execution (only used when `vllm_mode` is `"colocate"`)
 
@@ -639,6 +642,13 @@ class GRPOConfig(_BaseConfig):
             "help": "Backend for SGLang's distributed weight update group. Only `nccl` is supported initially."
         },
     )
+    sglang_weight_update_server_world_size: int = field(
+        default=1,
+        metadata={
+            "help": "Number of SGLang server ranks that will join the distributed weight update group. This should "
+            "match the number of SGLang ranks in the external server."
+        },
+    )
 
     # Parameters that control colocated vLLM execution (only used when `vllm_mode` is `"colocate"`)
     vllm_gpu_memory_utilization: float = field(
@@ -971,6 +981,8 @@ class GRPOConfig(_BaseConfig):
                 f"Invalid `sglang_weight_update_group_backend`: {self.sglang_weight_update_group_backend}. "
                 "Only 'nccl' is supported initially."
             )
+        if self.sglang_weight_update_server_world_size < 1:
+            raise ValueError("`sglang_weight_update_server_world_size` must be at least 1.")
 
         if self.use_transformers_paged:
             warnings.warn(

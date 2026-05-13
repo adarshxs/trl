@@ -250,6 +250,76 @@ class TestSGLangGeneration:
         with pytest.raises(NotImplementedError, match="text-only"):
             generation.generate(prompts=[[1]], images=[["image"]], num_generations=1)
 
+    def test_init_and_destroy_weights_update_group(self):
+        accelerator = SimpleNamespace(
+            is_main_process=True,
+            process_index=0,
+            wait_for_everyone=MagicMock(),
+        )
+        client = MagicMock()
+
+        with (
+            patch("trl.generation.sglang_generation.SGLangClient", return_value=client),
+            patch("trl.generation.sglang_generation.init_process_group", return_value="group") as init_pg,
+            patch("trl.generation.sglang_generation.dist.destroy_process_group") as destroy_pg,
+        ):
+            generation = SGLangGeneration(
+                model=object(),
+                accelerator=accelerator,
+                is_fsdp_enabled=False,
+                processing_class=object(),
+                sync_mode="distributed",
+                weight_update_group_name="trl",
+                weight_update_group_backend="nccl",
+                weight_update_server_world_size=2,
+            )
+            generation._get_master_address = MagicMock(return_value="127.0.0.1")
+            generation._get_free_port = MagicMock(return_value=1234)
+
+            generation.init_weights_update_group()
+            generation.destroy_weights_update_group()
+
+        client.init_weights_update_group.assert_called_once_with(
+            master_address="127.0.0.1",
+            master_port=1234,
+            rank_offset=1,
+            world_size=3,
+            group_name="trl",
+            backend="nccl",
+        )
+        init_pg.assert_called_once_with(
+            backend="nccl",
+            init_method="tcp://127.0.0.1:1234",
+            world_size=3,
+            rank=0,
+            group_name="trl",
+        )
+        client.destroy_weights_update_group.assert_called_once_with(group_name="trl")
+        destroy_pg.assert_called_once_with("group")
+        assert generation._weight_update_group is None
+
+    def test_weight_update_group_is_noop_when_sync_disabled(self):
+        accelerator = SimpleNamespace(
+            is_main_process=True,
+            process_index=0,
+            wait_for_everyone=MagicMock(),
+        )
+        client = MagicMock()
+
+        with patch("trl.generation.sglang_generation.SGLangClient", return_value=client):
+            generation = SGLangGeneration(
+                model=object(),
+                accelerator=accelerator,
+                is_fsdp_enabled=False,
+                processing_class=object(),
+                sync_mode="none",
+            )
+            generation.init_weights_update_group()
+            generation.destroy_weights_update_group()
+
+        client.init_weights_update_group.assert_not_called()
+        client.destroy_weights_update_group.assert_not_called()
+
 
 def test_grpo_config_rejects_vllm_and_sglang(tmp_path):
     with pytest.raises(ValueError, match="mutually exclusive"):
@@ -262,6 +332,7 @@ def test_grpo_config_sglang_sync_defaults(tmp_path):
     assert config.sglang_sync_mode == "none"
     assert config.sglang_weight_update_group_name == "trl"
     assert config.sglang_weight_update_group_backend == "nccl"
+    assert config.sglang_weight_update_server_world_size == 1
 
 
 def test_grpo_config_rejects_invalid_sglang_sync_mode(tmp_path):
@@ -272,3 +343,8 @@ def test_grpo_config_rejects_invalid_sglang_sync_mode(tmp_path):
 def test_grpo_config_rejects_invalid_sglang_weight_update_backend(tmp_path):
     with pytest.raises(ValueError, match="sglang_weight_update_group_backend"):
         GRPOConfig(output_dir=tmp_path, sglang_weight_update_group_backend="gloo")
+
+
+def test_grpo_config_rejects_invalid_sglang_weight_update_server_world_size(tmp_path):
+    with pytest.raises(ValueError, match="sglang_weight_update_server_world_size"):
+        GRPOConfig(output_dir=tmp_path, sglang_weight_update_server_world_size=0)

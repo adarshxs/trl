@@ -14,10 +14,26 @@
 
 """SGLang server generation backend for TRL trainers."""
 
+import os
+import socket
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
 
+import torch
+import torch.distributed as dist
 from accelerate.utils import broadcast_object_list, gather_object
+from packaging.version import Version
+from torch.distributed.distributed_c10d import (
+    Backend,
+    PrefixStore,
+    Store,
+    _new_process_group_helper,
+    _world,
+    default_pg_timeout,
+    rendezvous,
+)
 from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
 from ..extras.profiling import ProfilingContext
@@ -28,6 +44,55 @@ if TYPE_CHECKING:
     from accelerate import Accelerator
     from peft import PeftModel
     from transformers import PreTrainedModel
+
+
+def init_process_group(
+    backend: str | Backend | None = None,
+    init_method: str | None = None,
+    timeout: timedelta | None = None,
+    world_size: int = -1,
+    rank: int = -1,
+    store: Store | None = None,
+    group_name: str | None = None,
+    pg_options: Any | None = None,
+) -> dist.ProcessGroup:
+    """
+    Create a standalone process group without touching the trainer's default process group.
+    """
+    if store is not None and init_method is not None:
+        raise ValueError("Cannot specify both init_method and store.")
+
+    if store is not None:
+        if world_size <= 0:
+            raise ValueError("world_size must be positive if using store.")
+        if rank < 0:
+            raise ValueError("rank must be non-negative if using store.")
+    elif init_method is None:
+        init_method = "env://"
+
+    backend = Backend(backend) if backend else Backend("undefined")
+    timeout = timeout or default_pg_timeout
+
+    if store is None:
+        rendezvous_iterator = rendezvous(init_method, rank, world_size, timeout=timeout)
+        store, rank, world_size = next(rendezvous_iterator)
+        store.set_timeout(timeout)
+
+    store = PrefixStore(group_name or "", store)
+    pg_options_param_name = "backend_options" if Version(torch.__version__) >= Version("2.6") else "pg_options"
+    pg, _ = _new_process_group_helper(
+        world_size,
+        rank,
+        [],
+        backend,
+        store,
+        group_name=group_name,
+        **{pg_options_param_name: pg_options},
+        timeout=timeout,
+    )
+
+    _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
+    return pg
 
 
 class SGLangGeneration:
@@ -49,6 +114,10 @@ class SGLangGeneration:
         server_host: str = "0.0.0.0",
         server_port: int = 30000,
         server_timeout: float = 240.0,
+        sync_mode: str = "none",
+        weight_update_group_name: str = "trl",
+        weight_update_group_backend: str = "nccl",
+        weight_update_server_world_size: int = 1,
         # Generation configuration
         repetition_penalty: float = 1.0,
         temperature: float = 1.0,
@@ -68,6 +137,11 @@ class SGLangGeneration:
         self.server_host = server_host
         self.server_port = server_port
         self.server_timeout = server_timeout
+        self.sync_mode = sync_mode
+        self.weight_update_group_name = weight_update_group_name
+        self.weight_update_group_backend = weight_update_group_backend
+        self.weight_update_server_world_size = weight_update_server_world_size
+        self._weight_update_group = None
 
         self.repetition_penalty = repetition_penalty
         self.temperature = temperature
@@ -85,6 +159,63 @@ class SGLangGeneration:
                 server_port=self.server_port,
                 connection_timeout=self.server_timeout,
             )
+        accelerator.wait_for_everyone()
+
+    def _get_free_port(self) -> int:
+        with socket.socket() as sock:
+            sock.bind(("", 0))
+            return sock.getsockname()[1]
+
+    def _get_master_address(self) -> str:
+        return os.environ.get("MASTER_ADDR") or socket.gethostbyname(socket.gethostname())
+
+    def init_weights_update_group(self):
+        """
+        Initialize the distributed group used by SGLang's `update_weights_from_distributed` endpoint.
+        """
+        if self.sync_mode != "distributed":
+            return
+        if self._weight_update_group is not None:
+            return
+
+        accelerator = self.accelerator
+        if accelerator.is_main_process:
+            master_address = self._get_master_address()
+            master_port = self._get_free_port()
+            world_size = self.weight_update_server_world_size + 1
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                init_future = executor.submit(
+                    self.sglang_client.init_weights_update_group,
+                    master_address=master_address,
+                    master_port=master_port,
+                    rank_offset=1,
+                    world_size=world_size,
+                    group_name=self.weight_update_group_name,
+                    backend=self.weight_update_group_backend,
+                )
+                self._weight_update_group = init_process_group(
+                    backend=self.weight_update_group_backend,
+                    init_method=f"tcp://{master_address}:{master_port}",
+                    world_size=world_size,
+                    rank=0,
+                    group_name=self.weight_update_group_name,
+                )
+                init_future.result()
+        accelerator.wait_for_everyone()
+
+    def destroy_weights_update_group(self):
+        """
+        Destroy the distributed group used for SGLang weight updates.
+        """
+        if self.sync_mode != "distributed":
+            return
+
+        accelerator = self.accelerator
+        if accelerator.is_main_process:
+            self.sglang_client.destroy_weights_update_group(group_name=self.weight_update_group_name)
+            if self._weight_update_group is not None:
+                torch.distributed.destroy_process_group(self._weight_update_group)
+                self._weight_update_group = None
         accelerator.wait_for_everyone()
 
     def sync_weights(self):
