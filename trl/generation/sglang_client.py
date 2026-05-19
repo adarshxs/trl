@@ -131,7 +131,7 @@ class SGLangClient:
         sampling_params = {
             "temperature": temperature,
             "top_p": top_p,
-            "top_k": top_k,
+            "top_k": -1 if top_k == 0 else top_k,
             "max_new_tokens": max_tokens,
             "stop": None,
             "stop_token_ids": None,
@@ -168,11 +168,11 @@ class SGLangClient:
                         "sampled-token logprobs."
                     )
 
-                ids = [token_id for _, token_id in output_token_logprobs]
+                ids = [token_logprob[1] for token_logprob in output_token_logprobs]
                 prompt_ids.append(input_ids)
                 completion_ids.append(ids)
-                all_logprobs.append([[logprob] for logprob, _ in output_token_logprobs])
-                all_logprob_token_ids.append([[token_id] for _, token_id in output_token_logprobs])
+                all_logprobs.append([[token_logprob[0]] for token_logprob in output_token_logprobs])
+                all_logprob_token_ids.append([[token_logprob[1]] for token_logprob in output_token_logprobs])
 
         return {
             "prompt_ids": prompt_ids,

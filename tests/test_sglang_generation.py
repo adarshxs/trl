@@ -46,7 +46,9 @@ def make_sglang_response(token_ids):
                 "finish_reason": {"type": "stop"},
                 "prompt_tokens": 2,
                 "completion_tokens": len(token_ids),
-                "output_token_logprobs": [[-0.1 * (idx + 1), token_id] for idx, token_id in enumerate(token_ids)],
+                "output_token_logprobs": [
+                    [-0.1 * (idx + 1), token_id, None] for idx, token_id in enumerate(token_ids)
+                ],
             },
         }
     )
@@ -66,6 +68,7 @@ class TestSGLangClient:
         assert output["logprob_token_ids"] == [[[10], [11]]]
         client.session.post.assert_called_once()
         assert client.session.post.call_args.kwargs["json"]["return_logprob"] is True
+        assert client.session.post.call_args.kwargs["json"]["sampling_params"]["top_k"] == -1
 
     def test_generate_n_returns_stable_prompt_major_order(self):
         with patch.object(SGLangClient, "check_server"):
